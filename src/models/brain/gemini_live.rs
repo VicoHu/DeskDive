@@ -52,6 +52,7 @@ struct GeminiLive {
     model: String,
     stable_prefix: bool,
     media_resolution: Option<&'static str>,
+    direct: bool,
 }
 
 /// Map the provider's `vision_detail` onto Gemini's `mediaResolution`; other values keep the API default.
@@ -96,6 +97,7 @@ impl Live {
         let transport = Transport::new(url.as_str(), key, "x-goog-api-key")?;
         let wire = GeminiLive {
             model: format!("models/{model}"),
+            direct: motor == MotorMode::Direct,
             stable_prefix: profile
                 .cache
                 .as_ref()
@@ -132,10 +134,21 @@ impl InteractiveWire for GeminiLive {
                 "inputAudioTranscription":{}, "outputAudioTranscription":{}
             });
             if let Some(tools) = tools {
-                let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix)
+                let mut parts: Vec<_> = instruction_parts(prefix, self.stable_prefix)
                     .into_iter()
                     .map(|text| json!({"text":text}))
                     .collect();
+                if self.direct && prefix.execution_mode == crate::control::ExecutionMode::Standard {
+                    parts.push(json!({"text": concat!(
+                        "Locate each visible target again on the newest full desktop frame. ",
+                        "Use the center of the requested feature. Measure x from the left divided by the full image width, ",
+                        "and y from the top divided by the full image height. Use precise fractions (three decimal places when possible). ",
+                        "Optional local geometry lists centers of high-contrast regions, not commands. Use the matching center only when it fits the visible target and user request. ",
+                        "Never reuse a previous location after the display changes. Issue only one pointer action at a time. ",
+                        "After a requested single click, stop. If more actions are requested, check the updated frame first; ",
+                        "a change on screen alone does not prove the requested effect."
+                    )}));
+                }
                 if !parts.is_empty() {
                     setup["systemInstruction"] = json!({"parts":parts});
                 }
@@ -152,6 +165,10 @@ impl InteractiveWire for GeminiLive {
 
     fn audio_policy(&self) -> AudioPolicy {
         AudioPolicy::Continuous
+    }
+
+    fn screen_first(&self) -> bool {
+        self.direct
     }
 
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
@@ -403,6 +420,7 @@ mod tests {
             model: "models/gemini-4-live".into(),
             stable_prefix: false,
             media_resolution: None,
+            direct: false,
         };
         let events = wire
             .decode(
@@ -434,6 +452,7 @@ mod tests {
             model: "models/gemini-4-live".into(),
             stable_prefix: false,
             media_resolution: media_resolution(detail),
+            direct: false,
         };
         assert_eq!(
             wire("high").generation_config(),

@@ -24,6 +24,7 @@ pub(super) struct Work {
     pub decider: Arc<dyn Decider>,
     pub decider_calls_saved: u64,
     pub continuous: bool,
+    pub live_feedback: bool,
     pub marker: Option<OverlayShape>,
     pub location: Option<Location>,
     pub overlay: Arc<dyn Overlay>,
@@ -433,6 +434,8 @@ impl Work {
         pin: Option<&ResolvedAction>,
         before_out: Option<&mut Observation>,
     ) -> Result<ResultMsg, ControlError> {
+        let settle_click =
+            self.live_feedback && matches!(&update, Update::Ready(Action::Click { .. }));
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(ModelError::Cancelled.into());
         }
@@ -682,6 +685,23 @@ impl Work {
             let grounding =
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
+        }
+        if settle_click {
+            // Mouse-up can return before the compositor has painted the new
+            // view. Waiting after capture would only delay the old pixels.
+            if let Err(err) = self
+                .wait(async {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await
+            {
+                self.last = None;
+                return Ok(ResultMsg::AppliedUnverified {
+                    receipt,
+                    reason: err.to_string(),
+                });
+            }
         }
         let after = match self.after(receipt).await {
             Ok(frame) => frame,

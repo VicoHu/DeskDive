@@ -827,8 +827,8 @@ async fn withdrawing_an_active_tool_keeps_its_queued_sibling_and_allows_rotation
     let (listener, io, handle) = routed_live().await;
     handle.command("abandoned request".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
-    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     send(
         &mut ws,
         json!({"toolCall":{"functionCalls":[
@@ -845,6 +845,7 @@ async fn withdrawing_an_active_tool_keeps_its_queued_sibling_and_allows_rotation
     .await
     .unwrap();
     send(&mut ws, json!({"toolCallCancellation":{"ids":["a"]}})).await;
+    assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
     let reply = receive(&mut ws).await;
     let result = &reply["toolResponse"]["functionResponses"][0];
     assert_eq!(result["id"], "b", "{reply}");
@@ -1469,12 +1470,41 @@ async fn routed_gemini_text_uploads_first_screenshot_without_pcm() {
     handle.command("Describe the screen".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
     assert_eq!(
+        receive(&mut ws).await["realtimeInput"]["video"]["mimeType"],
+        "image/jpeg"
+    );
+    assert_eq!(
         receive(&mut ws).await["realtimeInput"]["text"],
         "Describe the screen"
     );
+    handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_single_click_rejects_duplicate_batch_and_refreshes_unchanged_screen() {
+    let (listener, io, handle) = routed_live().await;
+    handle.command("只单击可见按钮一次".into()).await.unwrap();
+    let (mut ws, _) = handshake(&listener).await;
+    assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
+    let click = |id| json!({"id":id,"name":"click","args":{"target":{"point":{"x":0.4,"y":0.6}}}});
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[click("a"),click("b")]}}),
+    )
+    .await;
+    let feedback = receive(&mut ws).await;
+    let answers = &feedback["toolResponse"]["functionResponses"];
+    assert_eq!(answers[0]["response"]["status"], "skipped");
+    assert_eq!(answers[1]["response"]["status"], "failed");
+    assert!(io.applied.lock().unwrap().is_empty());
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    wait_listening(&handle).await;
+    handle.command("Describe the screen".into()).await.unwrap();
+    assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
     assert_eq!(
-        receive(&mut ws).await["realtimeInput"]["video"]["mimeType"],
-        "image/jpeg"
+        receive(&mut ws).await["realtimeInput"]["text"],
+        "Describe the screen"
     );
     handle.stop().await.unwrap();
 }
@@ -1499,8 +1529,8 @@ async fn unexpected_dormant_tool_call_retires_the_socket_without_acting_or_pausi
     let (listener, io, handle) = routed_live().await;
     handle.command("Describe the display".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
-    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     wait_listening(&handle).await;
     let mut events = handle.events().await.unwrap();
@@ -1516,6 +1546,7 @@ async fn unexpected_dormant_tool_call_retires_the_socket_without_acting_or_pausi
 
     handle.command("Describe it again".into()).await.unwrap();
     let (mut fresh, _) = handshake(&listener).await;
+    assert!(receive(&mut fresh).await["realtimeInput"]["video"].is_object());
     assert_eq!(
         receive(&mut fresh).await["realtimeInput"]["text"],
         "Describe it again"
@@ -1529,8 +1560,8 @@ async fn dormant_terminal_events_keep_the_next_tool_withdrawal_on_the_right_turn
         let (listener, io, handle) = routed_live().await;
         handle.command("describe this screen".into()).await.unwrap();
         let (mut old, _) = handshake(&listener).await;
-        assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
         assert!(receive(&mut old).await["realtimeInput"]["video"].is_object());
+        assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
         send(&mut old, json!({"serverContent":{"turnComplete":true}})).await;
         wait_listening(&handle).await;
 
@@ -1554,8 +1585,8 @@ async fn dormant_terminal_events_keep_the_next_tool_withdrawal_on_the_right_turn
                 .is_close()
         );
         handle.command("continue the task".into()).await.unwrap();
-        assert!(receive(&mut next).await["realtimeInput"]["text"].is_string());
         assert!(receive(&mut next).await["realtimeInput"]["video"].is_object());
+        assert!(receive(&mut next).await["realtimeInput"]["text"].is_string());
         block_action(&io, &mut next).await;
         let token = io.tokens.lock().unwrap()[0].clone();
         send(&mut next, json!({"toolCallCancellation":{"ids":["job"]}})).await;
@@ -1573,8 +1604,8 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
         let (listener, _io, handle) = routed_live().await;
         handle.command("Describe this screen".into()).await.unwrap();
         let (mut old, _) = handshake(&listener).await;
-        assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
         assert!(receive(&mut old).await["realtimeInput"]["video"].is_object());
+        assert!(receive(&mut old).await["realtimeInput"]["text"].is_string());
         send(&mut old, json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}})).await;
         wait_listening(&handle).await;
 
@@ -1616,6 +1647,7 @@ async fn idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work() {
                 .is_close()
         );
         handle.command("Continue".into()).await.unwrap();
+        assert!(receive(&mut replacement).await["realtimeInput"]["video"].is_object());
         assert_eq!(
             receive(&mut replacement).await["realtimeInput"]["text"],
             "Continue"
@@ -1672,11 +1704,11 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
             .is_close()
     );
     handle.command("Describe my display".into()).await.unwrap();
+    assert!(receive(&mut next).await["realtimeInput"]["video"].is_object());
     assert_eq!(
         receive(&mut next).await["realtimeInput"]["text"],
         "Describe my display"
     );
-    assert!(receive(&mut next).await["realtimeInput"]["video"].is_object());
     send(
         &mut next,
         json!({"toolCall":{"functionCalls":[{"id":"inspect","name":"inspect","args":{}}]}}),
@@ -1749,8 +1781,8 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
     let (listener, _io, handle) = routed_live().await;
     handle.command("Describe the display".into()).await.unwrap();
     let (mut ws, _) = handshake(&listener).await;
-    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     send(&mut ws, json!({"serverContent":{"outputTranscription":{"text":"The editor is open"},"turnComplete":true}})).await;
     wait_listening(&handle).await;
     let mut events = handle.events().await.unwrap();
@@ -1790,6 +1822,7 @@ async fn dormant_socket_has_no_turn_timeout_and_graceful_close_allows_next_comma
         instructions.contains("The editor is open"),
         "{instructions}"
     );
+    assert!(receive(&mut new).await["realtimeInput"]["video"].is_object());
     assert_eq!(
         receive(&mut new).await["realtimeInput"]["text"],
         "Start a new description"

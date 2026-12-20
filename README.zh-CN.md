@@ -118,7 +118,7 @@ DeskDive 分为四层：交互入口层（`ui`、`cli`、`mcp`、`uplink`、原�
 | `doctor` / `self-check` / `bench` | 无（仅对已配置端点做连通探测） | 仅本机 |
 | 本地 `Ollama` + Whisper + `direct` / `os` | 无 | `127.0.0.1` 或局域网地址 |
 | 回合制 API（`DeepSeek`、OpenAI 兼容、Anthropic） | 不含 HUD 的截图与文本指令 | 配置的 API 地址 |
-| 实时语音加屏幕（`Gemini 4 Live`、`Qwen Omni`） | 麦克风音频与周期性画面 | 配置的实时接口 |
+| 实时语音加屏幕（`Gemini 4 Live`、`Qwen Omni`） | 麦克风音频或文字指令、屏幕画面和工具执行结果。Gemini Live 使用 `direct` 时还可能发送本地识别出的高对比度区域的归一化坐标。 | 配置的实时接口 |
 
 ---
 

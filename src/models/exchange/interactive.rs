@@ -1,5 +1,6 @@
 //! A warm socket belongs to one prompt epoch. The driver correlates turns,
 //! tool results and late usage. Codecs own only the wire grammar and ordering.
+mod geometry;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     pin::Pin,
@@ -119,6 +120,9 @@ pub(in crate::models) trait InteractiveWire: Send + Sync {
         tools: Option<Vec<Value>>,
     ) -> BoxFuture<'a, Result<(), ModelError>>;
     fn audio_policy(&self) -> AudioPolicy;
+    fn screen_first(&self) -> bool {
+        false
+    }
     fn encode(&mut self, message: Outbound<'_>) -> Frames;
     fn decode(
         &mut self,
@@ -158,10 +162,28 @@ impl Connection {
 }
 
 const MAX_COALESCED_OBSERVATIONS: usize = 64;
-type EncodedFrame = (u64, u64, Result<Option<String>, ModelError>);
+type EncodedFrame = (u64, u64, Result<Option<String>, ModelError>, String);
 
 const IMAGE_BUDGET: u64 = 128;
 const CONTEXT_BUDGET: u64 = 96_000;
+
+// Only opt into a one-click limit on explicit single-action requests. A
+// normal multi-step desktop task can require several independent clicks.
+fn single_click_request(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    (["只单击", "只点击", "只点", "仅单击", "仅点击"]
+        .iter()
+        .any(|s| text.contains(s))
+        && text.contains("一次"))
+        || [
+            "click only once",
+            "only click once",
+            "click exactly once",
+            "one click only",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+}
 
 async fn initial_snapshot(ctx: &Ctx) -> Result<EpochSnapshot, ModelError> {
     Ok(EpochSnapshot {
@@ -338,6 +360,7 @@ impl Live {
             folded: SessionMemory::from_summary(&prefix.summary),
             prefixes: self.prefixes.clone(),
             audio_policy: connection.wire.audio_policy(),
+            screen_first: brain && connection.wire.screen_first(),
             blocks: self.blocks,
             usage: self.usage.clone(),
             motor: self.motor,
@@ -359,7 +382,7 @@ impl Live {
             // an already-readable cancellation must settle before a queued local
             // tool response consumes its pending ID. Service one incoming item,
             // forward non-tool input so Audio/EOF cannot starve, and yield.
-            while ready_frame.is_some() || !session.deferred_tools.is_empty() {
+            while ready_frame.is_some() || session.feedback_ready() {
                 if let Some(incoming) =
                     tokio::task::unconstrained(receive(&mut connection.socket)).now_or_never()
                 {
@@ -390,16 +413,12 @@ impl Live {
                     tokio::task::consume_budget().await;
                     continue;
                 }
-                while let Some((command_id, result)) = session.deferred_tools.pop_front() {
-                    session
-                        .send_input(
-                            &ctx,
-                            &mut connection,
-                            BrainInput::ToolResult { command_id, result },
-                        )
-                        .await?;
+                if !session.screen_first || ready_frame.is_none() && session.feedback_ready() {
+                    while let Some(item) = session.deferred_tools.pop_front() {
+                        session.send_input(&ctx, &mut connection, item).await?;
+                    }
                 }
-                if let Some((id, revision, result)) = ready_frame.take() {
+                if let Some((id, revision, result, centers)) = ready_frame.take() {
                     let Some(data) = result? else {
                         session
                             .delivered(
@@ -417,6 +436,7 @@ impl Live {
                         break;
                     };
                     connection.dispatch(&ctx, Outbound::Image(data)).await?;
+                    session.centers = centers;
                     session.gate.mark_sent(id);
                     session
                         .delivered(&destination, FrameDelivery::Sent(id))
@@ -427,6 +447,12 @@ impl Live {
                         session.request_rotation(EpochRotationReason::ImageBudget);
                     }
                     next_frame = Instant::now() + Duration::from_secs(1);
+                    if session.screen_first {
+                        // Live consumes video asynchronously. Let the frame enter
+                        // the model context before a prompt or tool reply triggers
+                        // another prediction. Keep reading audio and cancellations.
+                        session.frame_ready_at = Some(next_frame);
+                    }
                     session.scene.observation_id = Some(id);
                     session.scene.revision = revision;
                     // An ambient video frame on its own does not start a response.
@@ -500,6 +526,7 @@ impl Live {
                         folded,
                         prefixes: self.prefixes.clone(),
                         audio_policy: connection.wire.audio_policy(),
+                        screen_first: brain && connection.wire.screen_first(),
                         blocks: self.blocks,
                         usage: self.usage.clone(),
                         motor: self.motor,
@@ -585,7 +612,10 @@ impl Live {
                 }
             }
             tokio::task::consume_budget().await;
+            let feedback_at = session.feedback_deadline();
             tokio::select! {
+                _ = tokio::time::sleep_until(feedback_at.unwrap_or(next_frame)),
+                    if feedback_at.is_some() => {}
                 _ = heartbeat.tick() => transport::ping(&mut connection.socket).await?,
                 _ = tokio::time::sleep_until(session.offer.unwrap_or(next_frame)),
                     if session.offer.is_some() && session.quiet() && ready_frame.is_none() && open => {},
@@ -692,7 +722,12 @@ struct Session {
     awaiting_turn: bool,
     done_while_pending: bool,
     latest: Option<(crate::desktop::Observation, u64)>,
-    deferred_tools: VecDeque<(String, ResultMsg)>,
+    deferred_tools: VecDeque<BrainInput>,
+    screen_first: bool,
+    centers: String,
+    single_click: bool,
+    clicked: bool,
+    frame_ready_at: Option<Instant>,
     scene: tools::Scene,
     seq: u64,
     pending: HashMap<String, (String, TurnAuthority)>,
@@ -767,6 +802,34 @@ impl Session {
         self.audio_policy != AudioPolicy::AudioBeforeImage || self.audio || self.text_input
     }
 
+    fn feedback_deadline(&self) -> Option<Instant> {
+        if self.deferred_tools.is_empty() {
+            return None;
+        }
+        if self.screen_first {
+            if self.latest.is_some() || !self.encoding.is_empty() {
+                return None;
+            }
+            return self.frame_ready_at;
+        }
+        Some(Instant::now())
+    }
+
+    fn feedback_ready(&self) -> bool {
+        self.feedback_deadline()
+            .is_some_and(|t| t <= Instant::now())
+    }
+
+    fn defer(&mut self, item: BrainInput) {
+        if self.screen_first {
+            // The owner queues the observation immediately after its trigger.
+            // Also permit text-only commands when no display is connected.
+            let grace = Instant::now() + Duration::from_millis(30);
+            self.frame_ready_at = Some(self.frame_ready_at.unwrap_or(grace).max(grace));
+        }
+        self.deferred_tools.push_back(item);
+    }
+
     fn quiet(&self) -> bool {
         !self.awaiting_turn
             && !self.audio_pending
@@ -785,12 +848,29 @@ impl Session {
     fn admit_latest(&mut self, edge: u32) {
         if let Some((observation, revision)) = self.latest.take() {
             let decision = self.gate.observe(&observation);
-            let skip = !decision.send_frame
+            // A new explicit request can refer to the very same screen as the
+            // previous action result. Re-send it alongside that request.
+            let refresh = self.screen_first
+                && self
+                    .deferred_tools
+                    .iter()
+                    .any(|t| matches!(t, BrainInput::Text(_)));
+            let skip = !refresh
+                && !decision.send_frame
                 && decision.reason == FrameReason::Unchanged
                 && self.gate.last_sent_observation_id().is_some()
                 && self.scene.revision == revision;
+            let measure = self.screen_first && !skip;
             self.encoding.push(
                 async move {
+                    let centers = if measure {
+                        let frame = observation.frame.clone();
+                        tokio::task::spawn_blocking(move || geometry::landmarks(&frame))
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     (
                         observation.observation_id,
                         revision,
@@ -801,6 +881,7 @@ impl Session {
                                 .await
                                 .map(Some)
                         },
+                        centers,
                     )
                 }
                 .boxed(),
@@ -844,9 +925,8 @@ impl Session {
                         fresh |= observation.captured_at >= next_frame;
                         self.latest = Some((observation, scene_revision));
                     }
-                    Some(Some(BrainInput::ToolResult { command_id, result })) => {
-                        self.deferred_tools.push_back((command_id, result));
-                    }
+                    Some(Some(item @ BrainInput::ToolResult { .. })) => self.defer(item),
+                    Some(Some(item @ BrainInput::Text(_))) if self.screen_first => self.defer(item),
                     Some(Some(other)) => self.send_input(ctx, connection, other).await?,
                 }
             }
@@ -902,9 +982,8 @@ impl Session {
                     }
                 }
             }
-            Some(BrainInput::ToolResult { command_id, result }) => {
-                self.deferred_tools.push_back((command_id, result));
-            }
+            Some(item @ BrainInput::ToolResult { .. }) => self.defer(item),
+            Some(item @ BrainInput::Text(_)) if self.screen_first => self.defer(item),
             Some(other) => self.send_input(ctx, connection, other).await?,
             None => {
                 self.latest = None;
@@ -929,6 +1008,8 @@ impl Session {
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
         self.done_while_pending = false;
+        self.single_click = false;
+        self.clicked = false;
         self.awaiting_turn = false;
         self.stage_transcripts();
         if std::mem::take(&mut self.turn_withdrawn) {
@@ -980,7 +1061,19 @@ impl Session {
             BrainInput::Observation { .. } => unreachable!("observations use the video encoder"),
             BrainInput::Text(ref text) => {
                 self.staged.stage(&item);
-                connection.dispatch(ctx, Outbound::Text(text)).await?;
+                self.single_click = self.screen_first && single_click_request(text);
+                self.clicked = false;
+                let annotated;
+                let prompt = if self.centers.is_empty() {
+                    text
+                } else {
+                    annotated = format!(
+                        "{text}\n[Local geometry of latest frame: normalized region centers (x,y): {}]",
+                        self.centers
+                    );
+                    &annotated
+                };
+                connection.dispatch(ctx, Outbound::Text(prompt)).await?;
                 self.text_input = true;
             }
             BrainInput::Audio(pcm) => {
@@ -1004,6 +1097,26 @@ impl Session {
                 };
                 self.stage_transcripts();
                 self.staged.stage(&item);
+                let mut output = result.wire_payload();
+                if name == "click"
+                    && matches!(
+                        result,
+                        ResultMsg::AppliedUnverified { .. }
+                            | ResultMsg::Executed { .. }
+                            | ResultMsg::Verified(_)
+                    )
+                {
+                    self.clicked = true;
+                }
+                if self.single_click && self.clicked && output.is_object() {
+                    output["instruction"] = json!(
+                        "The single requested click has been sent. Do not click again. End this turn now."
+                    );
+                } else if !self.centers.is_empty()
+                    && let Some(fields) = output.as_object_mut()
+                {
+                    fields.insert("latest_frame_region_centers_xy".into(), json!(self.centers));
+                }
                 connection
                     .dispatch(
                         ctx,
@@ -1011,7 +1124,7 @@ impl Session {
                             items: vec![Answer {
                                 id: command_id,
                                 name: &name,
-                                output: result.wire_payload(),
+                                output,
                                 correction: false,
                             }],
                             complete: self.pending.is_empty(),
@@ -1251,7 +1364,9 @@ impl Session {
                     if let Destination::Brain(events) = destination {
                         for id in ids {
                             let queued = self.deferred_tools.len();
-                            self.deferred_tools.retain(|(cid, _)| cid != &id);
+                            self.deferred_tools.retain(|item| !matches!(
+                                item, BrainInput::ToolResult { command_id, .. } if command_id == &id
+                            ));
                             let pending = self.pending.remove(&id);
                             if pending.is_some() || self.deferred_tools.len() != queued {
                                 self.turn_withdrawn = true;
@@ -1338,6 +1453,7 @@ impl Session {
         Ok(Some(invalidated))
     }
     fn invalidate(&mut self) {
+        self.centers.clear();
         self.encoding.clear();
         self.latest = None;
         self.scene = tools::Scene::default();
@@ -1345,6 +1461,8 @@ impl Session {
     }
 
     async fn interrupt(&mut self, events: &Events<BrainEvent>) -> Result<(), ModelError> {
+        self.single_click = false;
+        self.clicked = false;
         self.interrupted = true;
         self.turn_withdrawn = false;
         self.staged.abort();
@@ -1370,6 +1488,11 @@ impl Session {
         // addresses independent batches and may reuse a completed id.
         let mut ids = HashSet::new();
         let mut batch = Vec::with_capacity(calls.len());
+        if self.screen_first && !self.transcript.trim().is_empty() {
+            self.single_click = single_click_request(&self.transcript);
+        }
+        let mut click_reserved =
+            self.clicked || self.pending.values().any(|(name, _)| name == "click");
         for ToolCall { id, name, args } in calls {
             if id.trim().is_empty() || name.trim().is_empty() {
                 return Err(ModelError::Protocol(
@@ -1383,7 +1506,18 @@ impl Session {
                 return Err(ModelError::Protocol("Duplicate Live tool call id".into()));
             }
             let tool = if name == "observe" { "inspect" } else { &name };
-            let update = if !history::tool_allowed(tool, ctx.execution_mode, self.blocks) {
+            let extra_click = self.single_click
+                && (tool == "action_block"
+                    || (tool == "click"
+                        && (std::mem::replace(&mut click_reserved, true)
+                            || args
+                                .as_ref()
+                                .ok()
+                                .and_then(|arg| arg["count"].as_f64())
+                                .is_some_and(|n| n > 1.))));
+            let update = if extra_click {
+                Err(ModelError::Protocol("Only one individual click is allowed for this request. Do not retry a completed click.".into()).into())
+            } else if !history::tool_allowed(tool, ctx.execution_mode, self.blocks) {
                 Err(ModelError::Protocol(
                     "The current execution mode or profile does not permit this tool".into(),
                 )

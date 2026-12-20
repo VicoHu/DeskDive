@@ -1073,7 +1073,10 @@ impl Owner {
                 ..self.client_work()
             }
         } else {
-            self.work()
+            Work {
+                live_feedback: reply.tool.is_some() && self.models.capabilities.brain_video,
+                ..self.work()
+            }
         }
     }
 
@@ -1086,6 +1089,7 @@ impl Owner {
             decider: self.models.decider.clone(),
             decider_calls_saved: 0,
             continuous: self.models.capabilities.continuous_motor,
+            live_feedback: false,
             marker: None,
             location: None,
             desktop: self.desktop.clone(),

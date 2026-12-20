@@ -118,7 +118,7 @@ DeskDive is split into four layers: entry points (`ui`, `cli`, `mcp`, `uplink`, 
 | `doctor` / `self-check` / `bench` | None (TCP check only for configured endpoints) | Local machine |
 | Local `Ollama` + Whisper + `direct` / `os` | None | `127.0.0.1` / your LAN |
 | Turn-based API (`DeepSeek`, OpenAI-compat, Anthropic) | HUD-excluded screenshots + prompt text | Configured endpoint |
-| Live voice + screen (`Gemini 4 Live`, `Qwen Omni`) | Microphone audio + periodic frames | Configured realtime API |
+| Live voice + screen (`Gemini 4 Live`, `Qwen Omni`) | Microphone audio or typed prompts, screen frames, and tool results. Gemini Live with `direct` can also send normalized coordinates of high-contrast regions detected locally. | Configured realtime API |
 
 ---
 
